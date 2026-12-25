@@ -1,0 +1,39 @@
+name: gov-news
+# 官公庁の新着（題名・日付・リンクだけ）を集め、gov-news ブランチの gov_news.json 1つに保存する。
+# main には書き込まないので、統計の取得（fetch.yml）の push とは衝突しない。
+on:
+  schedule:
+    # GitHub の予約実行は数時間遅れることがある。時刻を狙わず毎時に分け、どれかが夕方までに届くようにする。
+    - cron: '47 * * * 1-5'       # 月 9:47 〜 土 8:47 JST
+    - cron: '47 12-23 * * 0'     # 日 21:47 〜 月 8:47 JST
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: { group: gov-news, cancel-in-progress: false }
+jobs:
+  news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: load previous result
+        run: |
+          mkdir -p out
+          # 終了コード2だけが「ブランチがまだない（初回）」。通信の失敗を初回と取り違えると「初めて見た時刻」が消えるので止める
+          code=0; git ls-remote --exit-code --heads origin gov-news > /dev/null || code=$?
+          if [ "$code" = 0 ]; then
+            git fetch --depth 1 origin gov-news
+            git show FETCH_HEAD:gov_news.json > out/gov_news.json
+          elif [ "$code" != 2 ]; then exit "$code"; fi
+      - run: python gov_news.py out/gov_news.json
+      - name: publish
+        run: |
+          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          # ファイル1つ・コミット1つだけのブランチとして毎回置き換える（履歴を増やさない）
+          blob=$(git hash-object -w out/gov_news.json)
+          tree=$(printf '100644 blob %s\tgov_news.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m "gov-news: $(date -u +%Y-%m-%dT%H:%MZ)")
+          git push --force origin "$commit:refs/heads/gov-news"
