@@ -21,7 +21,7 @@ from fetch import get
 
 KEEP_DAYS = 14
 MONTH_GRACE_DAYS = 7   # a new month's (year's) page may not exist yet this many days into the month
-NOTICE = ('出典：金融庁ウェブサイト、財務省ウェブサイト、公正取引委員会ホームページ。'
+NOTICE = ('出典：金融庁ウェブサイト、財務省ウェブサイト。'
           '各サイトの新着一覧の題名・日付・リンクを抜き出して加工したもので、各機関が作成したものではありません。')
 MON = 'jan feb mar apr may jun jul aug sep oct nov dec'.split()
 
@@ -33,7 +33,8 @@ SOURCES = {
             'url': lambda y, m: f'https://www.fsa.go.jp/recent/recent{y}.html'},
     'mof': {'name': '財務省', 'mode': 'group', 'per': 'month',
             'url': lambda y, m: f'https://www.mof.go.jp/public_relations/whats_new/{y}{m:02d}.html'},
-    'jftc': {'name': '公正取引委員会', 'mode': 'entry', 'per': 'month',
+    # 公正取引委員会は、GitHub からの取得を 403 で断っているため止めている
+    'jftc': {'name': '公正取引委員会', 'mode': 'entry', 'per': 'month', 'enabled': False,
              'url': lambda y, m: f'https://www.jftc.go.jp/houdou/pressrelease/{y}/{MON[m - 1]}/index.html'},
     # 日本銀行は、商用目的の転載・複製に事前の相談を求めているため止めている（https://www.boj.or.jp/about/copyright.htm）
     'boj': {'name': '日本銀行', 'mode': 'rss', 'per': 'feed', 'enabled': False,
@@ -115,7 +116,10 @@ def parse_html(raw, base, mode):
             if not date: continue
             if FOOTER.search(text): break
             if text == 'もっと見る': continue
-            if link: out.append((date, cat, text, link)); cat = ''
+            if link:
+                p = out[-1] if out else None     # the category label is itself linked to the same page: fold it into the title
+                if p and p[0] == date and p[3] == link and not p[1] and len(p[2]) <= CATEGORY_MAX: cat = out.pop()[2]
+                out.append((date, cat, text, link)); cat = ''
             else: cat = text if len(text) <= CATEGORY_MAX else ''
             continue
         if d:
