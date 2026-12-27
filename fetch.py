@@ -23,11 +23,15 @@ Sources (government statistics only; index providers' files are NOT stored here 
   - codes/keyed.json: sources that need an API key (e-Stat, EDINET). Keys come ONLY from GitHub Actions secrets
     (environment variables ESTAT_APP_ID / EDINET_API_KEY). They are never written to data/, the manifest or the
     log: error messages are redacted, and a response that contains the key is not saved.
+BIS files: when the BIS API (stats.bis.org) does not answer, the same dataset is read from the official bulk download
+of the BIS Data Portal (https://data.bis.org/bulkdownload), cut to the same series and saved with the same columns.
+The result is compared with the previous file first; if both ways fail, the previous file is kept and the failure is
+listed in the manifest. manifest "fallback" lists the files that came from the bulk download.
 BOJ specs with "every": "weekly" (資金循環統計) are fetched once a week and on their release day in the BOJ calendar.
 manifest.json lists every file with its hash ("files") and the time it was last fetched ("at").
 Each file is written only when its content changes, so the git history shows real updates.
 """
-import json, os, re, sys, time, hashlib, datetime, urllib.request, urllib.error, urllib.parse
+import csv, io, json, os, re, sys, time, hashlib, datetime, zipfile, urllib.request, urllib.error, urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, 'data')
@@ -75,7 +79,80 @@ def get_fed_package(rel, label, lastobs, tries):
         return get(f'{FED_DDP}Output.aspx?{q}', tries=tries)
     raise RuntimeError(f'Fed DDP {rel}: no package labelled {label}')
 
-def get_source(src, tries=2):
+# ---- BIS: API first, official bulk download when the API is down
+BIS_API = re.compile(r'https://stats\.bis\.org/api/v2/data/dataflow/BIS/(WS_\w+)/[\d.]+/([^?]*)')
+BIS_BULK = 'https://data.bis.org/static/bulk/{}_csv_flat.zip'
+BIS_DIMS = {   # dimensions of each dataset, in the order of the API key
+    'WS_CREDIT_GAP': 'FREQ BORROWERS_CTY TC_BORROWERS TC_LENDERS CG_DTYPE'.split(),
+    'WS_DSR': 'FREQ BORROWERS_CTY DSR_BORROWERS'.split(),
+    'WS_SPP': 'FREQ REF_AREA VALUE UNIT_MEASURE'.split(),
+    'WS_TC': 'FREQ BORROWERS_CTY TC_BORROWERS TC_LENDERS VALUATION UNIT_TYPE TC_ADJUST'.split(),
+    'WS_CBTA': 'FREQ REF_AREA COMP_METHOD UNIT_MEASURE'.split(),
+    'WS_CBPOL': 'FREQ REF_AREA'.split(),
+}
+BIS = {'down': None, 'zips': {}, 'used': []}      # state of this run
+
+def bis_code(v):
+    """'JP: Japan' -> 'JP' (the bulk files write codes with their labels); other text is left as it is"""
+    m = re.match(r'([A-Z0-9_]{1,12}):(\s|$)', v)
+    return m.group(1) if m else v
+
+def bis_series(rows, dims):
+    out = {}
+    for r in rows:
+        try: out.setdefault(tuple(r[d] for d in dims), {})[r['TIME_PERIOD']] = float(r['OBS_VALUE'])
+        except (KeyError, ValueError, TypeError): pass
+    return out
+
+def bis_check(new, old, dims):
+    """Stop if the bulk file does not look like the previous file: lost series, older data, or another scale."""
+    n, o = bis_series(new, dims), bis_series(old, dims)
+    if not n: raise RuntimeError('bulk file: no observations for this key')
+    lost = [k for k in o if o[k] and k not in n]
+    if lost: raise RuntimeError(f'bulk file: {len(lost)} series missing, e.g. {".".join(lost[0])}')
+    if o and max(max(s) for s in n.values()) < max(max(s) for s in o.values() if s): raise RuntimeError('bulk file: older than the previous file')
+    both = [(n[k][t], v) for k, s in o.items() for t, v in s.items() if t in n[k]]
+    off = sum(1 for a, b in both if abs(a - b) > max(3.0, 0.5 * abs(b)))
+    if o and (not both or off > 0.02 * len(both)): raise RuntimeError(f'bulk file: values differ from the previous file ({off} of {len(both)})')
+
+def bis_bulk(flow, key, rel):
+    dims, want = BIS_DIMS[flow], [set(filter(None, p.split('+'))) for p in key.split('.')]
+    if len(want) != len(dims): raise RuntimeError(f'bulk file: key {key} does not fit {flow}')
+    if flow not in BIS['zips']: BIS['zips'][flow] = get(BIS_BULK.format(flow), tries=2, timeout=300)
+    z = zipfile.ZipFile(io.BytesIO(BIS['zips'][flow]))
+    name = next(n for n in z.namelist() if n.lower().endswith('.csv'))
+    p = os.path.join(DATA, rel); old, cols = [], None
+    if os.path.exists(p):
+        with open(p, encoding='utf-8', newline='') as f:
+            rd = csv.DictReader(f); old = list(rd); cols = rd.fieldnames
+    rows = []
+    with z.open(name) as f:
+        rd = csv.reader(io.TextIOWrapper(f, 'utf-8-sig', newline=''))
+        head = [h.split(':')[0].strip() for h in next(rd)]              # 'FREQ:Frequency' -> 'FREQ'
+        at = [head.index(d) for d in dims]
+        for r in rd:
+            if len(r) == len(head) and all(not w or bis_code(r[i]) in w for i, w in zip(at, want)):
+                rows.append({h: bis_code(v) for h, v in zip(head, r)})
+    bis_check(rows, old, dims)
+    cols = cols or [h for h in head if h not in ('STRUCTURE', 'STRUCTURE_ID', 'ACTION')]
+    rows.sort(key=lambda r: tuple(r[d] for d in dims) + (r['TIME_PERIOD'],))
+    out = io.StringIO(); w = csv.DictWriter(out, cols, restval='', extrasaction='ignore', lineterminator='\n')
+    w.writeheader(); w.writerows(rows)
+    return out.getvalue().encode()
+
+def get_bis(url, rel, tries):
+    """A BIS API address -> csv. After one failure the API is not tried again in this run."""
+    flow, key = BIS_API.match(url).groups()
+    if not BIS['down']:
+        try: return get(url, tries=tries)
+        except Exception as e: BIS['down'] = str(e)
+    try: blob = bis_bulk(flow, key, rel)
+    except Exception as e: raise RuntimeError(f"{BIS['down']} / {e}")
+    BIS['used'].append(rel); LOG.append(f'BIS API down: {rel} read from the bulk download')
+    return blob
+
+def get_source(src, tries=2, rel=None):
+    if isinstance(src, str) and rel and BIS_API.match(src): return get_bis(src, rel, tries)
     if isinstance(src, str): return get(src, tries=tries)
     if 'fed' in src: return get_fed_package(src['fed'], src['label'], src.get('lastobs'), tries)
     return get_page_link(src['page'], src['match'], tries)
@@ -201,8 +278,13 @@ def main():
     extra = os.path.join(ROOT, 'codes', 'extra.json')
     if os.path.exists(extra): files.update(json.load(open(extra)))
     for rel, url in files.items():
-        try: put(rel, get(url))
-        except Exception as e: man['errors'].append(f'{rel}: {e}')
+        try: put(rel, get_source(url, tries=4, rel=rel))
+        except Exception as e:
+            man['errors'].append(f'{rel}: {e}')
+            p = os.path.join(DATA, rel)            # keep the last good file listed, so that the other data can still be used
+            if os.path.exists(p):
+                man['files'][rel] = hashlib.sha256(open(p, 'rb').read()).hexdigest()[:16]; man['skipped'].append(rel)
+                if (prev.get('at') or {}).get(rel): man['at'][rel] = prev['at'][rel]
     # BOJ time-series API. Specs with "every": "weekly" are fetched once a week and on their release day
     # ("release": the statistic's name in the BOJ calendar), e.g. 資金循環統計 (3,000 series, 64 requests).
     tday = jst_today().isoformat()
@@ -225,7 +307,7 @@ def main():
     for rel, src in (json.load(open(opt)).items() if os.path.exists(opt) else []):
         if not due(rel): keep(rel); continue
         try:
-            put(rel, get_source(src))
+            put(rel, get_source(src, rel=rel))
         except Exception as e:
             man['warnings'].append(f'{rel}: {e}'[:300])
             if rel in (prev.get('files') or {}): keep(rel)
@@ -275,6 +357,7 @@ def main():
         except Exception as e:
             man['warnings'].append(redact(f'{rel}: {e}')[:300])
             if rel in (prev.get('files') or {}): keep(rel)
+    if BIS['used']: man['fallback'] = BIS['used']
     save('manifest.json', json.dumps(man, ensure_ascii=False, indent=1).encode())
     print('\n'.join(LOG) or 'no changes'); print('errors:', man['errors']); print('warnings:', man['warnings'])
     print('skipped (weekly, not due):', len(man['skipped']))
